@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 export const RESERVED_SLUGS = new Set([
   'api',
@@ -33,29 +34,76 @@ export function isValidHttpUrl(value) {
   }
 }
 
+const URL_PREFIXES = [
+  ['https://apps.apple.com/app/', '~a/'],
+  ['https://play.google.com/store/apps/details?id=', '~p/'],
+  ['https://', '~s/'],
+  ['http://', '~h/'],
+];
+
+function compactUrl(url) {
+  if (!url) return '';
+  for (const [full, short] of URL_PREFIXES) {
+    if (url.startsWith(full)) return short + url.slice(full.length);
+  }
+  return url;
+}
+
+function expandUrl(val) {
+  if (!val) return '';
+  for (const [full, short] of URL_PREFIXES) {
+    if (val.startsWith(short)) return full + val.slice(short.length);
+  }
+  return val;
+}
+
 export function encodeStatelessPayload(data) {
-  const compact = {
-    n: data.appName,
-    i: data.iosUrl || '',
-    a: data.androidUrl || '',
-    w: data.websiteUrl || '',
-  };
-  return Buffer.from(JSON.stringify(compact), 'utf8').toString('base64url');
+  const compact = [
+    data.appName || '',
+    compactUrl(data.iosUrl || ''),
+    compactUrl(data.androidUrl || ''),
+    compactUrl(data.websiteUrl || ''),
+  ];
+  const deflated = zlib.deflateRawSync(Buffer.from(JSON.stringify(compact), 'utf8'));
+  return deflated.toString('base64url');
 }
 
 export function decodeStatelessPayload(token) {
   try {
-    const parsed = JSON.parse(
-      Buffer.from(String(token || ''), 'base64url').toString('utf8')
-    );
-    if (!parsed || typeof parsed !== 'object') return null;
-    const iosUrl = isValidHttpUrl(parsed.i) ? String(parsed.i || '') : '';
-    const androidUrl = isValidHttpUrl(parsed.a) ? String(parsed.a || '') : '';
-    const websiteUrl = isValidHttpUrl(parsed.w) ? String(parsed.w || '') : '';
+    const buf = Buffer.from(String(token || ''), 'base64url');
+    let parsed;
+    try {
+      parsed = JSON.parse(zlib.inflateRawSync(buf).toString('utf8'));
+    } catch {
+      parsed = JSON.parse(buf.toString('utf8'));
+    }
+
+    let appName = 'App';
+    let iosRaw = '';
+    let androidRaw = '';
+    let webRaw = '';
+
+    if (Array.isArray(parsed)) {
+      appName = String(parsed[0] || 'App').slice(0, 80);
+      iosRaw = expandUrl(String(parsed[1] || ''));
+      androidRaw = expandUrl(String(parsed[2] || ''));
+      webRaw = expandUrl(String(parsed[3] || ''));
+    } else if (parsed && typeof parsed === 'object') {
+      appName = String(parsed.n || 'App').slice(0, 80);
+      iosRaw = String(parsed.i || '');
+      androidRaw = String(parsed.a || '');
+      webRaw = String(parsed.w || '');
+    } else {
+      return null;
+    }
+
+    const iosUrl = isValidHttpUrl(iosRaw) ? iosRaw : '';
+    const androidUrl = isValidHttpUrl(androidRaw) ? androidRaw : '';
+    const websiteUrl = isValidHttpUrl(webRaw) ? webRaw : '';
     if (!iosUrl && !androidUrl && !websiteUrl) return null;
     return {
       slug: token,
-      appName: String(parsed.n || 'App').slice(0, 80),
+      appName,
       iosUrl,
       androidUrl,
       websiteUrl,
